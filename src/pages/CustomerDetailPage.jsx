@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import Icon from '../components/Icon'
 import PetDetailPage from './PetDetailPage'
-import { bookingsApi, extractMessage } from '../logic'
+import { bookingsApi, extractMessage, petsApi } from '../logic'
+import { getUserPets } from '@/logic/pets'
+import PetCard from '@/components/Petcard'
 
 const formatDate = value => {
   if (!value) return '—'
@@ -89,47 +91,63 @@ function matchBookingToCustomer(booking, customer) {
   )
 }
 
-function normalizeBooking(booking = {}, index = 0) {
-  const dateValue = booking.date || booking.bookingDate || booking.createdAt
-  const totalAmount = booking.totalAmount || booking.amount || booking.consultationFee || booking.fee || 3000000
-  const paidAmount = booking.paidAmount || booking.paid || totalAmount
 
-  return {
-    ...booking,
-    id: booking.id || booking.bookingId || `BKG-${index + 1}`,
-    date: dateValue,
-    time: booking.startTime || booking.time || '10:00',
-    doctor: booking.doctorName || booking.veterinarian || booking.vetName || 'Dr. John',
-    reason: booking.reason || booking.visitReason || 'Re-exam',
-    status: normalizeStatus(booking.status),
-    comment: booking.note || booking.comment || 'Note',
-    transactionId: booking.transactionId || toSlugId(booking.id || booking.bookingId || index + 1),
-    totalAmount,
-    paidAmount,
-    paymentStatus: booking.paymentStatus || (paidAmount >= totalAmount ? 'Paid' : 'Pending'),
-    petId: booking.petId || booking.pet?.id || booking.petName || `pet-${index + 1}`,
-    petName: booking.petName || booking.pet?.name || `Pet ${index + 1}`,
-    petSpecies: booking.petSpecies || booking.pet?.species || 'Dog',
-    petBreed: booking.petBreed || booking.pet?.breed || 'Corgy',
-    petGender: booking.petGender || booking.pet?.gender || 'male',
-    petAge: booking.petAge ?? booking.pet?.age ?? '18 months',
-    petWeight:
-      booking.petWeight ||
-      booking.pet?.weight ||
-      booking.examinationMeta?.weight ||
-      '8kg',
-    petDescription:
-      booking.petDescription ||
-      booking.pet?.description ||
-      'A small Chiba was hospitalized with a broken leg, needed special care.',
-  }
-}
+
+// Normalize a pet coming directly from the /pets API
+
 
 function OwnerField({ label, value, multiline = false }) {
   return (
-    <div className={`flex gap-3 mb-2.5 ${multiline ? 'items-start' : 'items-center'}`}>
-      <div className="text-[14px] font-bold text-[#312263] min-w-[150px]">{label}</div>
-      <div className={`text-[14px] ${multiline ? 'text-gray-600 leading-6' : 'text-gray-700'}`}>{value}</div>
+    <div className={`flex gap-2 md:gap-3 mb-2.5 ${multiline ? 'items-start flex-col sm:flex-row' : 'items-center'}`}>
+      <div className="text-[13px] md:text-[14px] font-bold text-[#312263] min-w-[120px] md:min-w-[150px]">{label}</div>
+      <div className={`text-[13px] md:text-[14px] ${multiline ? 'text-gray-600 leading-6' : 'text-gray-700'}`}>{value}</div>
+    </div>
+  )
+}
+
+// Add-pet form fields definition — mirrors normalizePetPayload from pets.js
+
+
+
+function AppointmentSkeleton() {
+  return (
+    <div className="overflow-x-auto animate-pulse">
+      <table className="w-full border-collapse min-w-[760px]">
+        <thead>
+          <tr>
+            {['Date', 'Time', 'Doctor', 'Reason for visit', 'Status', 'Comment', 'Action'].map(header => (
+              <th key={header} className="cm-table-head">{header}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {[1, 2, 3].map(i => (
+            <tr key={i}>
+              {Array.from({ length: 7 }).map((_, j) => (
+                <td key={j} className="cm-table-cell">
+                  <div className="h-3 bg-gray-200 rounded w-[80%]" />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function PetCardSkeleton() {
+  return (
+    <div className="flex flex-col gap-6 animate-pulse">
+      {[1, 2].map(i => (
+        <div key={i} className="rounded-[24px] border border-gray-200 bg-gray-100 p-4 h-[300px]">
+          <div className="h-2 bg-gray-200 rounded w-24 mb-3" />
+          <div className="h-5 bg-gray-200 rounded w-20 mb-2" />
+          <div className="h-2 bg-gray-200 rounded w-16 mb-3" />
+          <div className="h-2 bg-gray-200 rounded w-full mb-1" />
+          <div className="h-2 bg-gray-200 rounded w-[80%]" />
+        </div>
+      ))}
     </div>
   )
 }
@@ -138,14 +156,46 @@ export default function CustomerDetailPage({ customer, onBack }) {
   const [tab, setTab] = useState('owner')
   const [appointments, setAppointments] = useState(customer?.bookings || [])
   const [loadingAppointments, setLoadingAppointments] = useState(true)
-  const [appointmentsError, setAppointmentsError] = useState('')
+  const [appointmentsError, setAppointmentsError] = useState(false)
   const [selectedPetId, setSelectedPetId] = useState(null)
   const [openedPet, setOpenedPet] = useState(null)
 
+  // Pet management state
+  const [apiPets, setApiPets] = useState([])
+  const [loadingPets, setLoadingPets] = useState(true)
+  const [petsError, setPetsError] = useState('')
+  const [showAddPetForm, setShowAddPetForm] = useState(false)
+  const [addPetLoading, setAddPetLoading] = useState(false)
+  const [addPetError, setAddPetError] = useState('')
+
+  const ownerName = customer?.owner || customer?.name || 'Customer'
+  const ownerEmail = customer?.email || 'spongydesign77@gmail.com'
+
+  // Load bookings for this customer
+  const loadAppointments = async () => {
+    try {
+      setLoadingAppointments(true)
+      setAppointmentsError('')
+      const data = await bookingsApi.getVetBookings()
+      const filtered = data
+        .filter(booking => matchBookingToCustomer(booking, customer))
+        .map(normalizeBooking)
+        .sort((a, b) => {
+          const aDate = new Date(a?.date || 0).getTime()
+          const bDate = new Date(b?.date || 0).getTime()
+          return bDate - aDate
+        })
+      setAppointments(filtered)
+    } catch (error) {
+      setAppointmentsError(extractMessage(error?.payload) || error?.message || 'Unable to load booking requests.')
+    } finally {
+      setLoadingAppointments(false)
+    }
+  }
+
   useEffect(() => {
     let active = true
-
-    const loadAppointments = async () => {
+    const run = async () => {
       try {
         setLoadingAppointments(true)
         setAppointmentsError('')
@@ -154,11 +204,7 @@ export default function CustomerDetailPage({ customer, onBack }) {
         const filtered = data
           .filter(booking => matchBookingToCustomer(booking, customer))
           .map(normalizeBooking)
-          .sort((a, b) => {
-            const aDate = new Date(a?.date || 0).getTime()
-            const bDate = new Date(b?.date || 0).getTime()
-            return bDate - aDate
-          })
+          .sort((a, b) => new Date(b?.date || 0) - new Date(a?.date || 0))
         setAppointments(filtered)
       } catch (error) {
         if (!active) return
@@ -167,73 +213,83 @@ export default function CustomerDetailPage({ customer, onBack }) {
         if (active) setLoadingAppointments(false)
       }
     }
-
-    loadAppointments()
-    return () => {
-      active = false
-    }
+    run()
+    return () => { active = false }
   }, [customer])
 
-  const ownerName = customer?.owner || customer?.name || 'Customer'
-  const ownerEmail = customer?.email || 'spongydesign77@gmail.com'
-
-  const pets = useMemo(() => {
-    const grouped = new Map()
-    appointments.forEach((booking, index) => {
-      const key = String(booking.petId || `pet-${index + 1}`)
-      if (!grouped.has(key)) {
-        grouped.set(key, {
-          id: key,
-          name: booking.petName || `Pet ${index + 1}`,
-          species: booking.petSpecies || 'Dog',
-          breed: booking.petBreed || 'Corgy',
-          gender: String(booking.petGender || 'male').toLowerCase(),
-          age: booking.petAge || '18 months',
-          weight: booking.petWeight || '8kg',
-          description: booking.petDescription || 'No note',
-          createdAt: booking.date,
-          bookings: [booking],
-          fileId: `${toSlugId(customer?.id || ownerName)}-PET${String(index + 1).padStart(2, '0')}`,
-        })
-      } else {
-        const existing = grouped.get(key)
-        existing.bookings.push(booking)
-        if (!existing.description || existing.description === 'No note') {
-          existing.description = booking.petDescription || existing.description
-        }
-        if (!existing.createdAt || new Date(booking.date).getTime() < new Date(existing.createdAt).getTime()) {
-          existing.createdAt = booking.date
-        }
-      }
-    })
-    return [...grouped.values()]
-  }, [appointments, customer?.id, ownerName])
-
-  const selectedPet = useMemo(() => {
-    if (!pets.length) return null
-    return pets.find(pet => String(pet.id) === String(selectedPetId)) || pets[0]
-  }, [pets, selectedPetId])
+  // Load pets directly from the /pets API
+  const loadPets = async () => {
+    try {
+      setLoadingPets(true)
+      setPetsError('')
+      const data = await petsApi.getUserPets()
+      setApiPets((Array.isArray(data) ? data : []).map((p, i) => normalizePetFromApi(p, i, customer, ownerName)))
+    } catch (error) {
+      setPetsError(extractMessage(error?.payload) || error?.message || 'Unable to load pets.')
+    } finally {
+      setLoadingPets(false)
+    }
+  }
 
   useEffect(() => {
-    if (!pets.length) {
-      setSelectedPetId(null)
-      return
+    let active = true
+    const run = async () => {
+      try {
+        setLoadingPets(true)
+        setPetsError('')
+        const data = await petsApi.getUserPets()
+        if (!active) return
+        setApiPets((Array.isArray(data) ? data : []).map((p, i) => normalizePetFromApi(p, i, customer, ownerName)))
+      } catch (error) {
+        if (!active) return
+        setPetsError(extractMessage(error?.payload) || error?.message || 'Unable to load pets.')
+      } finally {
+        if (active) setLoadingPets(false)
+      }
     }
-    setSelectedPetId(prev => (prev && pets.some(item => String(item.id) === String(prev)) ? prev : String(pets[0].id)))
-  }, [pets])
+    run()
+    return () => { active = false }
+  }, [customer])
 
-  const bills = useMemo(
-    () =>
-      appointments.map((appointment, index) => ({
-        id: appointment.id || index,
-        date: appointment.date,
-        transactionId: appointment.transactionId || `${toSlugId(appointment.id)}${index}`,
-        total: formatMoney(appointment.totalAmount),
-        paid: formatMoney(appointment.paidAmount),
-        paymentStatus: String(appointment.paymentStatus || 'Paid'),
-      })),
-    [appointments]
-  )
+  // Derive pets from bookings as fallback / supplement
+  
+
+  // Merge: prefer API pets, fall back to booking-derived pets
+  useEffect(() => {
+    if(customer.id && !apiPets.length) {
+      console.log(customer.id);
+      
+      getUserPets(customer.id).then((pets) => {
+        console.log(pets);
+        setApiPets(pets)
+        
+      })
+      console.log(apiPets);
+      
+      
+    }
+  } , [customer])
+
+ 
+
+  
+
+  
+
+  const handleAddPet = async values => {
+    try {
+      setAddPetLoading(true)
+      setAddPetError('')
+      const created = await petsApi.addPet(values)
+      const normalized = normalizePetFromApi(created || values, apiPets.length, customer, ownerName)
+      setApiPets(prev => [...prev, normalized])
+      setShowAddPetForm(false)
+    } catch (error) {
+      setAddPetError(extractMessage(error?.payload) || error?.message || 'Unable to add pet.')
+    } finally {
+      setAddPetLoading(false)
+    }
+  }
 
   if (openedPet) {
     return (
@@ -245,13 +301,17 @@ export default function CustomerDetailPage({ customer, onBack }) {
           description: openedPet.description,
         }}
         onBack={() => setOpenedPet(null)}
-        onDeleted={() => setOpenedPet(null)}
+        onDeleted={() => {
+          setApiPets(prev => prev.filter(p => String(p.id) !== String(openedPet.id)))
+          setOpenedPet(null)
+        }}
       />
     )
   }
 
   return (
-    <div className="space-y-4   ">
+    <div className="space-y-4">
+      {/* Breadcrumb */}
       <div className="flex items-center gap-2 text-[15px] text-gray-700">
         <button
           className="border-none bg-transparent cursor-pointer text-[#1c1c1c] p-1 rounded-md hover:bg-black/5"
@@ -266,13 +326,13 @@ export default function CustomerDetailPage({ customer, onBack }) {
         <span className="font-semibold">{ownerName}</span>
       </div>
 
-      <h1 className="text-[44px] leading-none font-extrabold text-[#2d186f] tracking-tight">{ownerName}</h1>
+      <h1 className="text-[14px] md:text-[24px] leading-none font-extrabold text-black tracking-tight">{ownerName}</h1>
 
-      <div className="flex  items-center justify-center lg:justify-start gap-2 flex-wrap">
+      {/* Tab strip */}
+      <div className="flex items-center justify-start gap-2 flex-wrap overflow-x-auto">
         {[
           ['owner', 'Owner information'],
           ['appointment', 'Appointment'],
-          ['bills', 'Bills'],
         ].map(([id, label]) => (
           <button
             key={id}
@@ -284,21 +344,38 @@ export default function CustomerDetailPage({ customer, onBack }) {
         ))}
       </div>
 
-      <div className="grid  grid-cols-1 xl:grid-cols-[minmax(0,1fr)_420px] gap-4">
-        <div className="cm-soft-card pb-20 p-6 min-h-[580px]">
-          {appointmentsError && (
-            <div className="mb-4 rounded-xl border border-red-200 bg-red-50 text-red-600 px-4 py-3 text-sm">
-              {appointmentsError}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_420px] gap-4">
+        {/* Left panel */}
+        <div className="cm-soft-card p-4 md:p-6 pb-16 md:pb-20 min-h-[400px] md:min-h-[580px]">
+          {/* Bookings error — dismissible + retryable */}
+          {appointmentsError == true && (
+            <div className="mb-4 rounded-xl border border-red-200 bg-red-50 text-red-600 px-4 py-3 text-sm flex items-start gap-3">
+              <span className="flex-1">{appointmentsError}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  className="text-xs font-semibold underline underline-offset-2 hover:text-red-800"
+                  onClick={loadAppointments}
+                >
+                  Retry
+                </button>
+                <button
+                  className="text-red-400 hover:text-red-600 leading-none"
+                  onClick={() => setAppointmentsError('')}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
           )}
 
+          {/* Owner information tab */}
           {tab === 'owner' && (
             <div className="h-full flex flex-col">
-              <div className="flex gap-6 flex-wrap pb-5 border-b border-[#eceff3]">
-                <div className="w-[130px] h-[130px] rounded-[24px] bg-gradient-to-br from-[#d8e2ea] to-[#a3c9d4] flex items-center justify-center flex-shrink-0">
-                  <Icon name="user" size={52} color="#ffffff" />
+              <div className="flex gap-4 md:gap-6 flex-wrap pb-5 border-b border-[#eceff3]">
+                <div className="w-[90px] h-[90px] md:w-[130px] md:h-[130px] rounded-[20px] md:rounded-[24px] bg-gradient-to-br from-[#d8e2ea] to-[#a3c9d4] flex items-center justify-center flex-shrink-0">
+                  <Icon name="user" size={42} color="#ffffff" />
                 </div>
-                <div className="flex-1 min-w-[280px]">
+                <div className="flex-1 min-w-[200px]">
                   <div className="flex items-center justify-between flex-wrap gap-2 text-[14px] text-gray-400 mb-6">
                     <span>Record ID: {toSlugId(customer?.id || ownerName) || 'D2303L'}</span>
                     <span>Creation date : {formatDate(customer?.date || appointments[0]?.date)}</span>
@@ -313,7 +390,7 @@ export default function CustomerDetailPage({ customer, onBack }) {
                 <OwnerField label="Address:" value={customer?.address || '110 Tran Phu, Ha Dong, Ha Noi'} />
                 <OwnerField label="Customer Resource:" value="Advertisement" />
                 <OwnerField label="Customer Segment:" value="Advertisement" />
-                <OwnerField label="DisDiscount Segment:" value="Advertisement" />
+                <OwnerField label="Discount Segment:" value="Advertisement" />
                 <OwnerField
                   label="Note:"
                   multiline
@@ -324,30 +401,26 @@ export default function CustomerDetailPage({ customer, onBack }) {
                 />
               </div>
 
-              <div className="mt-auto pt-6 flex justify-end">
-                <button className="cm-action-pill active">
-                  <Icon name="edit" size={14} />
-                  Update
-                </button>
-              </div>
+              <div className="mt-auto pt-6 flex justify-end" />
             </div>
           )}
 
+          {/* Appointment tab */}
           {tab === 'appointment' && (
             <>
               {loadingAppointments ? (
-                <div className="py-12 text-center text-gray-500">Loading booking requests...</div>
+                <AppointmentSkeleton />
               ) : !appointments.length ? (
-                <div className="py-12 text-center text-gray-500">No booking requests found for this customer.</div>
+                <div className="py-12 text-center text-gray-500">
+                  No booking requests found for this customer.
+                </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse min-w-[760px]">
                     <thead>
                       <tr>
                         {['Date', 'Time', 'Doctor', 'Reason for visit', 'Status', 'Comment', 'Action'].map(header => (
-                          <th key={header} className="cm-table-head">
-                            {header}
-                          </th>
+                          <th key={header} className="cm-table-head">{header}</th>
                         ))}
                       </tr>
                     </thead>
@@ -379,10 +452,32 @@ export default function CustomerDetailPage({ customer, onBack }) {
             </>
           )}
 
+          {/* Bills tab */}
           {tab === 'bills' && (
             <>
               {loadingAppointments ? (
-                <div className="py-12 text-center text-gray-500">Loading bills...</div>
+                <div className="overflow-x-auto animate-pulse">
+                  <table className="w-full border-collapse min-w-[760px]">
+                    <thead>
+                      <tr>
+                        {['Date', 'Transaction ID', 'Total', 'Paid', 'Payment status', 'Action'].map(header => (
+                          <th key={header} className="cm-table-head">{header}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[1, 2, 3].map(i => (
+                        <tr key={i}>
+                          {Array.from({ length: 6 }).map((_, j) => (
+                            <td key={j} className="cm-table-cell">
+                              <div className="h-3 bg-gray-200 rounded w-[80%]" />
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               ) : !bills.length ? (
                 <div className="py-12 text-center text-gray-500">No bills found for this customer.</div>
               ) : (
@@ -391,9 +486,7 @@ export default function CustomerDetailPage({ customer, onBack }) {
                     <thead>
                       <tr>
                         {['Date', 'Transaction ID', 'Total', 'Paid', 'Payment status', 'Action'].map(header => (
-                          <th key={header} className="cm-table-head">
-                            {header}
-                          </th>
+                          <th key={header} className="cm-table-head">{header}</th>
                         ))}
                       </tr>
                     </thead>
@@ -427,63 +520,70 @@ export default function CustomerDetailPage({ customer, onBack }) {
           )}
         </div>
 
-        <div className="cm-soft-card p-4 min-h-[620px]">
-          <div className="text-center text-teal font-bold text-[30px] mb-4">Pet&apos;s medical record books</div>
+        {/* Right panel — pet records */}
+        <div className="cm-soft-card p-4 min-h-[400px] xl:min-h-[620px]">
+          <div className="flex items-center justify-between mb-4">
+            <div className="text-center text-teal font-bold text-[22px] md:text-[18px]">
+              User Pet&apos;s :
+            </div>
+            
+          </div>
 
-          {!pets.length ? (
-            <div className="h-full flex items-center justify-center text-gray-500 text-sm">
-              No pet records available for this customer.
+          {/* Add-pet form */}
+          {showAddPetForm && (
+            <AddPetForm
+              onSubmit={handleAddPet}
+              onCancel={() => { setShowAddPetForm(false); setAddPetError('') }}
+              loading={addPetLoading}
+              error={addPetError}
+            />
+          )}
+
+          {/* Pets load error — dismissible + retryable */}
+          {petsError && apiPets.length === 0 && (
+            <div className="mb-3 rounded-xl border border-red-200 bg-red-50 text-red-600 px-3 py-2 text-sm flex items-start gap-2">
+              <span className="flex-1">{petsError}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  className="text-xs font-semibold underline underline-offset-2 hover:text-red-800"
+                  onClick={loadPets}
+                >
+                  Retry
+                </button>
+                <button className="text-red-400 hover:text-red-600 leading-none" onClick={() => setPetsError('')}>
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
+
+          {loadingPets ? (
+            <PetCardSkeleton />
+          ) : !apiPets.length && !petsError ? (
+            <div className="h-full flex flex-col items-center justify-center text-gray-500 text-sm gap-2 py-12">
+              <Icon name="paw" size={48} color="#c0c0c0" />
+              <span>No pets registered for this customer.</span>
+              <button
+                className="cm-action-pill active mt-2"
+                onClick={() => setShowAddPetForm(true)}
+              >
+                <Icon name="plus" size={14} />
+                Add first pet
+              </button>
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="rounded-[24px] border border-[#d4d7dc] bg-[#f3f3f5] h-[192px] flex flex-col items-center justify-center text-gray-400">
-                  <Icon name="plus" size={40} color="#b6b6b6" />
-                  <span className="text-xl font-semibold">Add form</span>
-                </div>
-
-                {pets.map((pet, index) => {
-                  const isSelected = String(selectedPet?.id) === String(pet.id)
+              <div className="flex flex-col">
+                {apiPets.map((pet, index) => {
+                  
                   return (
-                    <button
-                      key={`${pet.id}-${index}`}
-                      className={`rounded-[24px] border p-4 text-left h-[192px] transition-colors ${
-                        isSelected
-                          ? 'bg-[#e8ddfb] border-[#d5c5f7]'
-                          : 'bg-white border-[#d4d7dc] hover:border-teal'
-                      }`}
-                      onClick={() => {
-                        if (isSelected) {
-                          setOpenedPet(pet)
-                          return
-                        }
-                        setSelectedPetId(String(pet.id))
-                      }}
-                    >
-                      <div className="text-[12px] text-gray-400 mb-3">
-                        Creation date : {formatDate(pet.createdAt)}
-                      </div>
-                      <div className="text-[44px] leading-none font-semibold text-[#151515] mb-1 max-w-full truncate">
-                        {pet.name}
-                      </div>
-                      <div className="text-[34px] leading-tight text-gray-500 mb-3 truncate">({pet.breed})</div>
-                      <div className="text-[15px] text-gray-500 leading-5 line-clamp-2">
-                        {pet.description}
-                      </div>
-                      <div className="mt-2">
-                        <Icon
-                          name={pet.gender === 'female' ? 'female' : 'male'}
-                          size={20}
-                          color={pet.gender === 'female' ? '#ff5ca8' : '#43b8ec'}
-                        />
-                      </div>
-                    </button>
+                    <PetCard fnc={setOpenedPet} data={pet} />
                   )
                 })}
               </div>
 
               <div className="text-xs text-gray-400 mt-3">
-                Click once to select a pet card, click again to open its full medical record screen.
+                Click once to select, click again to open the full medical record.
               </div>
             </>
           )}

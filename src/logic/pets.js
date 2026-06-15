@@ -28,9 +28,9 @@ export async function getAllPets() {
   return asArray(payload)
 }
 
-export async function getUserPets() {
-  const payload = await request('/pets')
-  return asArray(payload)
+export async function getUserPets(id) {
+  const payload = await request(`/users/${id}`)
+  return asArray(payload.pets)
 }
 
 export async function updatePet(petId, values) {
